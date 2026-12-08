@@ -26,25 +26,22 @@ def solve_capacity(pairs, cap, total_value):
 
     Field c holds the best value achievable with weight at most c.
     """
-    width = total_value.bit_length() + 2
+    # Every field stays <= total_value < 2 ** (width - 1), and adding v
+    # to a field (a subset not using this item) stays <= total_value,
+    # so no addition carries between fields.
+    width = total_value.bit_length() + 1
     fields = cap + 1
     full = (1 << (fields * width)) - 1
     rep = full // ((1 << width) - 1)          # 1 at the base of each field
     high = rep << (width - 1)                 # guard bit of each field
-    masks = {}
     dp = 0
     for w, v in pairs:
-        mask = masks.get(w)
-        if mask is None:
-            # All bits of fields >= w; zeroes the fields the item
-            # cannot fit into and everything past the capacity.
-            mask = full ^ ((1 << (w * width)) - 1)
-            masks[w] = mask
-        cand = ((dp << (w * width)) + v * rep) & mask
+        # Field c of cand is dp[c - w] + v; fields below w are zero.
+        cand = (dp + v * rep) << (w * width)
         # SWAR field-wise max(dp, cand): high bit set where dp >= cand.
         m = ((dp | high) - cand) & high
         sel = (m << 1) - (m >> (width - 1))   # expand to whole fields
-        dp = cand ^ ((dp ^ cand) & sel)
+        dp = (cand ^ ((dp ^ cand) & sel)) & full
     return (dp >> (cap * width)) & ((1 << width) - 1)
 
 
@@ -54,7 +51,11 @@ def solve_value(pairs, cap, total_value):
     Field x holds the minimum weight achieving value exactly x,
     or cap + 1 (sentinel) when x is unreachable / overweight.
     """
-    width = 64
+    # Byte-aligned width with room for the sentinel plus one weight:
+    # every field stays below the guard bit, so no carry between fields.
+    max_w = max(w for w, v in pairs)
+    nbytes = ((cap + 1 + max_w).bit_length() + 8) // 8
+    width = nbytes * 8
     fields = total_value + 1
     full = (1 << (fields * width)) - 1
     rep = full // ((1 << width) - 1)
@@ -66,29 +67,33 @@ def solve_value(pairs, cap, total_value):
         part = parts.get(v)
         if part is None:
             low_rep = ((1 << (v * width)) - 1) // ((1 << width) - 1)
-            part = (full ^ ((1 << (v * width)) - 1), inf * low_rep)
+            part = inf * low_rep
             parts[v] = part
-        mask, low_inf = part
-        cand = (((dp << (v * width)) + w * rep) & mask) | low_inf
+        low_inf = part
+        # Field x of cand is dp[x - v] + w; fields below v get the
+        # sentinel so the min keeps their old value.
+        cand = ((dp + w * rep) << (v * width)) | low_inf
         # SWAR field-wise min(dp, cand): high bit set where cand >= dp.
         m = ((cand | high) - dp) & high
         sel = (m << 1) - (m >> (width - 1))
-        dp = cand ^ ((dp ^ cand) & sel)
-    view = memoryview(dp.to_bytes(fields * 8, "little")).cast("Q")
+        dp = (cand ^ ((dp ^ cand) & sel)) & full
+    data = dp.to_bytes(fields * nbytes, "little")
     for x in range(total_value, -1, -1):
-        if view[x] <= cap:
+        if int.from_bytes(data[x * nbytes:(x + 1) * nbytes], "little") <= cap:
             return x
     return 0
 
 
-def solve_frontier(pairs, cap):
-    """Sparse DP over nondominated (weight, value) pairs.
-
-    Returns None if the frontier grows past the point where
-    meet-in-the-middle is cheaper.
-    """
+def frontier_list(pairs, cap, limit):
+    """Pareto frontier of subset (weight, value) pairs, weight ascending
+    and value strictly increasing.  Returns None past `limit` entries,
+    or early when it is clearly doubling with many items still to go
+    (value roughly proportional to weight), where splitting the items
+    in half is cheaper."""
     frontier = [(0, 0)]
+    remaining = len(pairs)
     for wi, vi in pairs:
+        remaining -= 1
         shifted = [(w + wi, v + vi) for w, v in frontier if w + wi <= cap]
         merged = []
         append = merged.append
@@ -113,42 +118,32 @@ def solve_frontier(pairs, cap):
                 append((w, v))
                 best = v
         frontier = merged
-        if len(frontier) > 6000:
+        if len(frontier) > limit or (len(frontier) > 700 and remaining > 10):
             return None
-    return frontier[-1][1]
+    return frontier
+
+
+def solve_frontier(pairs, cap):
+    frontier = frontier_list(pairs, cap, 6000)
+    return None if frontier is None else frontier[-1][1]
 
 
 def solve_mitm(pairs, cap):
-    """Meet in the middle: enumerate both halves, prune one to its
-    Pareto frontier, then combine with a two-pointer sweep."""
+    """Meet in the middle: Pareto frontier of each half, combined with
+    a two-pointer sweep."""
     half = len(pairs) // 2
-
-    def subsets(items):
-        out = [(0, 0)]
-        for wi, vi in items:
-            out += [(w + wi, v + vi) for w, v in out if w + wi <= cap]
-        return out
-
-    left = subsets(pairs[:half])
-    right = subsets(pairs[half:])
-    right.sort()
-    frontier = []
-    best = -1
-    for w, v in right:
-        if v > best:
-            frontier.append((w, v))
-            best = v
-    left.sort(reverse=True)
+    left = frontier_list(pairs[:half], cap, 1 << 30)
+    right = frontier_list(pairs[half:], cap, 1 << 30)
     answer = 0
     j = 0
-    nf = len(frontier)
-    # Left weights descend, so the room left ascends and the frontier
+    nf = len(right)
+    # Left weights descend, so the room left ascends and the right
     # pointer only moves forward.
-    for w, v in left:
+    for w, v in reversed(left):
         room = cap - w
-        while j + 1 < nf and frontier[j + 1][0] <= room:
+        while j + 1 < nf and right[j + 1][0] <= room:
             j += 1
-        total = v + frontier[j][1]
+        total = v + right[j][1]
         if total > answer:
             answer = total
     return answer
@@ -186,8 +181,8 @@ def solve_case(weights, values, cap):
     total_value = sum(vs)
     n = len(pairs)
     # Estimated packed-DP work: items x table words.
-    cap_work = n * (cap * (total_value.bit_length() + 2)) if cap < 100000 else None
-    val_work = n * total_value * 64 if total_value < 100000 else None
+    cap_work = n * (cap * (total_value.bit_length() + 1)) if cap < 100000 else None
+    val_work = n * total_value * 48 if total_value < 100000 else None
     if n <= 30 and (cap_work is None or cap_work > 4000000) \
             and (val_work is None or val_work > 4000000):
         answer = solve_frontier(pairs, cap)
